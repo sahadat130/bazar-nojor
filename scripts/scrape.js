@@ -1,4 +1,4 @@
-// Daily TCB (Trading Corporation of Bangladesh) Dhaka retail price scraper.
+﻿// Daily TCB (Trading Corporation of Bangladesh) Dhaka retail price scraper.
 //
 // We use TCB instead of DAM: TCB publishes a genuinely daily-updated Excel
 // (.xlsx) file with clean, correctly-encoded Bengali text and real columns
@@ -40,20 +40,35 @@ async function fetchInsecure(url, attempts = 4) {
   throw lastErr;
 }
 
-async function findLatestDetailPageUrl() {
+async function listDetailPageUrls() {
   const res = await fetchInsecure(LISTING_URL);
   const html = await res.text();
-  const match = html.match(/href="(\/pages\/daily-rmps\/[^"]+)"/);
-  if (!match) throw new Error('No daily-rmps detail links found — TCB may have changed their page structure.');
-  return 'https://tcb.gov.bd' + match[1];
+  const urls = [...new Set([...html.matchAll(/href="(\/pages\/daily-rmps\/[^"]+)"/g)].map((m) => m[1]))];
+  if (!urls.length) throw new Error('No daily-rmps detail links found — TCB may have changed their page structure.');
+  return urls.map((u) => 'https://tcb.gov.bd' + u); // newest first
 }
 
-async function findXlsxUrl(detailPageUrl) {
-  const res = await fetchInsecure(detailPageUrl);
-  const html = await res.text();
-  const match = html.match(/https:\/\/objectstorage[^"'\s]+\.xlsx/);
-  if (!match) throw new Error('No .xlsx file link found on the detail page — TCB may have changed their format.');
-  return match[0];
+// TCB posts the daily report as an .xlsx on some days and only as a scanned PDF
+// on others. Take the NEWEST entry that has either; an xlsx is exact, a PDF is
+// read by OCR (scripts/pdf-ocr.js).
+async function findLatestReport() {
+  const urls = await listDetailPageUrls();
+  for (const detailUrl of urls) {
+    const res = await fetchInsecure(detailUrl);
+    const html = await res.text();
+    const xlsx = html.match(/https:\/\/objectstorage[^"'\s<>]+\.xlsx/);
+    const pdf = html.match(/https:\/\/objectstorage[^"'\s<>]+\.pdf/);
+    const date = (html.match(/[০-৯]{2}-[০-৯]{2}-[০-৯]{4}/) || [])[0] || null;
+    if (xlsx) return { kind: 'xlsx', url: xlsx[0], detailUrl, date };
+    if (pdf) return { kind: 'pdf', url: pdf[0], detailUrl, date };
+    console.log('No .xlsx or .pdf on', decodeURI(detailUrl).slice(-40), '- trying an older entry');
+  }
+  return null;
+}
+// "০২-১০-২০২৬" (DD-MM-YYYY, Bengali digits) -> 20261002, so dates compare.
+function dateKey(s) {
+  const m = String(s || '').replace(/[০-৯]/g, (d) => '০১২৩৪৫৬৭৮৯'.indexOf(d)).match(/(\d{2})-(\d{2})-(\d{4})/);
+  return m ? Number(m[3] + m[2] + m[1]) : 0;
 }
 
 function round2(n) {
@@ -107,33 +122,84 @@ function slugify(name, index) {
   return `item-${index + 1}`;
 }
 
+// Build items from a scanned PDF. The table has a fixed row order, so names,
+// units and categories come from the last good data.json and only the numbers
+// are OCR'd; every row is cross-checked (see pdf-ocr.js) or the run fails.
+async function itemsFromPdf(buf, existing) {
+  const { readReport, pctChange } = require('./pdf-ocr');
+  const prev = (existing.items || []).filter((it) => /^item-\d+$/.test(it.id));
+  if (prev.length < 30) throw new Error('No earlier spreadsheet data to take product names from — run once on a day that has an .xlsx.');
+  const rows = await readReport(buf, prev, (m) => console.log('OCR', m));
+  if (rows.length !== prev.length) {
+    throw new Error(`PDF has ${rows.length} price rows but data.json has ${prev.length} items — the table changed; refusing to guess.`);
+  }
+  const bad = rows.map((r, i) => (r.values ? null : `${prev[i].name}: ${r.problems.join('; ')}`)).filter(Boolean);
+  if (bad.length) throw new Error('Could not verify these rows from the PDF:\n  ' + bad.join('\n  '));
+  const weakMonth = rows.filter((r) => r.problems.some((p) => p.startsWith('weak: month'))).length;
+  const weakYear = rows.filter((r) => r.problems.some((p) => p.startsWith('weak: year'))).length;
+  const noYear = rows.filter((r) => r.problems.some((p) => p.startsWith('year-ago'))).length;
+  console.log(`OCR check: ${rows.length - weakMonth - weakYear - noYear} rows fully verified, ${weakMonth} month-weak, ${weakYear} year-weak, ${noYear} year blank.`);
+  if (weakMonth > 3) throw new Error(`${weakMonth} rows could not be confirmed against their month %; refusing to publish OCR data.`);
+  return prev.map((p, i) => {
+    const v = rows[i].values;
+    return {
+      cat: p.cat, name: p.name, unit: p.unit,
+      lo: v.lo, hi: v.hi,
+      mLo: v.mLo, mHi: v.mHi, mPct: v.mPct,
+      yLo: v.yLo, yHi: v.yHi, yPct: v.yPct,
+    };
+  });
+}
+
 async function main() {
   console.log('Finding latest TCB daily report...');
-  const detailUrl = await findLatestDetailPageUrl();
-  console.log('Detail page:', detailUrl);
+  const found = await findLatestReport();
+  if (!found) {
+    console.log('No .xlsx or .pdf among the recent TCB reports - keeping existing data.');
+    return;
+  }
+  console.log(`Latest report: ${found.kind.toUpperCase()}, dated ${found.date || '?'}`);
+  console.log('Detail page:', found.detailUrl);
+  console.log('File:', found.url);
 
-  const xlsxUrl = await findXlsxUrl(detailUrl);
-  console.log('Excel file:', xlsxUrl);
+  const existing = fs.existsSync(DATA_PATH) ? JSON.parse(fs.readFileSync(DATA_PATH, 'utf8')) : {};
 
-  const res = await fetchInsecure(xlsxUrl);
-  if (!res.ok) throw new Error(`Failed to download xlsx: ${res.status}`);
-  const buf = Buffer.from(await res.arrayBuffer());
-
-  const wb = XLSX.read(buf, { type: 'buffer' });
-  const sheet = wb.Sheets[wb.SheetNames[0]];
-  const rows = XLSX.utils.sheet_to_json(sheet, { header: 1 });
-
-  const items = extractItems(rows);
-  if (items.length < 30) {
-    console.error(`SAFETY STOP: only extracted ${items.length} items (expected 50+). TCB may have changed their spreadsheet layout. Refusing to write.`);
-    process.exit(1);
+  // Skip the (slow) download/OCR when we already have this day.
+  if (found.date && existing.date === found.date) {
+    console.log(`Report date ${found.date} matches existing data — nothing to update.`);
+    return;
+  }
+  if (found.date && existing.date && dateKey(found.date) < dateKey(existing.date)) {
+    console.log(`Report date ${found.date} is older than existing ${existing.date} — keeping existing data.`);
+    return;
   }
 
-  const reportDate = extractReportDate(rows);
-  const existing = fs.existsSync(DATA_PATH) ? JSON.parse(fs.readFileSync(DATA_PATH, 'utf8')) : {};
+  const res = await fetchInsecure(found.url);
+  if (!res.ok) throw new Error(`Failed to download ${found.kind}: ${res.status}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+
+  let items, reportDate;
+  if (found.kind === 'xlsx') {
+    const wb = XLSX.read(buf, { type: 'buffer' });
+    const sheet = wb.Sheets[wb.SheetNames[0]];
+    const rows = XLSX.utils.sheet_to_json(sheet, { header: 1 });
+    items = extractItems(rows);
+    if (items.length < 30) {
+      console.error(`SAFETY STOP: only extracted ${items.length} items (expected 50+). TCB may have changed their spreadsheet layout. Refusing to write.`);
+      process.exit(1);
+    }
+    reportDate = extractReportDate(rows);
+  } else {
+    items = await itemsFromPdf(buf, existing);
+    reportDate = found.date;
+  }
 
   if (reportDate && existing.date === reportDate) {
     console.log(`Report date ${reportDate} matches existing data — nothing to update.`);
+    return;
+  }
+  if (reportDate && existing.date && dateKey(reportDate) < dateKey(existing.date)) {
+    console.log(`Report date ${reportDate} is older than existing ${existing.date} — keeping existing data.`);
     return;
   }
 
@@ -153,10 +219,10 @@ async function main() {
   };
 
   fs.writeFileSync(DATA_PATH, JSON.stringify(out, null, 2) + '\n');
-  console.log(`Wrote ${withIds.length} items for report date ${out.date}.`);
+  console.log(`Wrote ${withIds.length} items for report date ${out.date} (from ${found.kind}).`);
 }
-
 main().catch(e => {
   console.error('Scrape failed:', e);
   process.exit(1);
 });
+

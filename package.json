@@ -7,7 +7,9 @@
     "scrape": "node scripts/scrape.js"
   },
   "dependencies": {
-    "xlsx": "^0.18.5",
-    "undici": "^6.19.8"
+    "jpeg-js": "^0.4.4",
+    "tesseract.js": "^7.0.0",
+    "undici": "^6.19.8",
+    "xlsx": "^0.18.5"
   }
 }
